@@ -4,10 +4,35 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
+import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
 
-/** 英文(默认)、简体和繁体三份界面文字要一一对上:同样的条目、同样的占位符(繁体对照简体);英文里不该留着没翻的中文。 */
+/**
+ * 英文(默认)、简体和繁体三份界面文字要一一对上:同样的条目、同样的占位符(繁体对照简体);英文里不该留着没翻的中文。
+ * 其他语言([others])也要和英文一一对上,复数按各自语言的数量词写全。
+ */
 class StringResourcesTest {
+    /** 中英以外的一种界面语言:资源文件夹,和这种语言的复数要写哪几个数量词(按 CLDR 的复数规则)。 */
+    private class Other(val folder: String, val locale: Locale, val quantities: Set<String>) {
+        val texts by lazy { ResFileTexts(folder, locale) }
+    }
+
+    private val others = listOf(
+        Other("values-ja", Locale.JAPANESE, setOf("other")),
+        Other("values-ko", Locale.KOREAN, setOf("other")),
+        Other("values-ar", Locale.forLanguageTag("ar"), setOf("zero", "one", "two", "few", "many", "other")),
+        Other("values-fa", Locale.forLanguageTag("fa"), setOf("one", "other")),
+        Other("values-ug", Locale.forLanguageTag("ug"), setOf("one", "other")),
+        Other("values-b+ug+Latn", Locale.forLanguageTag("ug-Latn"), setOf("one", "other")),
+        Other("values-es", Locale.forLanguageTag("es"), setOf("one", "many", "other")),
+        Other("values-pt", Locale.forLanguageTag("pt"), setOf("one", "many", "other")),
+        Other("values-ru", Locale.forLanguageTag("ru"), setOf("one", "few", "many", "other")),
+        // 印尼语的资源文件夹沿用安卓的旧语言代码 in
+        Other("values-in", Locale.forLanguageTag("id"), setOf("other")),
+        Other("values-tr", Locale.forLanguageTag("tr"), setOf("one", "other")),
+        Other("values-vi", Locale.forLanguageTag("vi"), setOf("other")),
+    )
+
     private val en = ResFileTexts.english
     private val zh = ResFileTexts.chinese
     private val hant = ResFileTexts.traditional
@@ -47,11 +72,77 @@ class StringResourcesTest {
     }
 
     @Test
-    fun englishHasNoChineseLeftOver() {
-        // 例子里的博主名本来就是中文
-        val allowed = fixed + "chat_example_creator"
+    fun otherLanguagesMatchEnglish() {
+        for (o in others) {
+            val t = o.texts
+            assertEquals(o.folder, en.strings.keys - fixed, t.strings.keys)
+            assertEquals(o.folder, en.plurals.keys, t.plurals.keys)
+            for (name in t.strings.keys - setOf("date_month_day", "date_year_month_day")) {
+                assertEquals("${o.folder}/$name", args(en.strings.getValue(name)), args(t.strings.getValue(name)))
+            }
+            for (name in t.plurals.keys) {
+                val forms = t.plurals.getValue(name)
+                assertEquals("${o.folder}/$name", o.quantities, forms.keys)
+                val expected = args(en.plurals.getValue(name).getValue("other"))
+                forms.forEach { (q, v) ->
+                    val actual = args(v)
+                    val mayOmitCount = o.folder == "values-ar" && q in setOf("one", "two") && "%1\$d" in expected
+                    if (mayOmitCount) {
+                        assertTrue("${o.folder}/$name/$q", actual == expected || actual == expected - "%1\$d")
+                    } else {
+                        assertEquals("${o.folder}/$name/$q", expected, actual)
+                    }
+                }
+            }
+        }
+    }
+
+    /** 不用汉字的语言里不该留着没翻的中文;日语本来就用汉字,不查。 */
+    @Test
+    fun otherLanguagesHaveNoChineseLeftOver() {
         val cjk = Regex("[\\u4e00-\\u9fff]")
-        val left = en.strings.filter { (k, v) -> k !in allowed && cjk.containsMatchIn(v) }.keys +
+        // 维吾尔语面向国内用户:要照着屏幕找的中文名字(小红书、群名、小爱通话)保留原文
+        val uyghurLiterals = setOf(
+            "chat_example_follow", "chat_example_follow_title", "chat_example_follow_blurb", "chat_example_group_summary",
+            "calls_audio_conflict_hint_xiaomi",
+        )
+        for (o in others.filter { it.folder != "values-ja" }) {
+            val allowed = if ("ug" in o.folder) uyghurLiterals else emptySet()
+            val left = o.texts.strings.filter { (k, v) -> k !in allowed && cjk.containsMatchIn(v) }.keys +
+                o.texts.plurals.filter { (_, forms) -> forms.values.any(cjk::containsMatchIn) }.keys
+            assertEquals(o.folder, emptySet<String>(), left)
+        }
+    }
+
+    /** 每种界面语言在资源里都有对应的文件夹,ui_locale 写的就是这种语言。 */
+    @Test
+    fun everyAppLanguageHasItsTexts() {
+        val byLanguage = others.associateBy { AppLanguage.modernCode(it.locale.language) }
+        for (l in AppLanguage.entries) {
+            val code = l.language ?: continue
+            if (code == "zh" || code == "en") continue
+            val o = byLanguage[code]
+            assertTrue("$l has no folder", o != null)
+            assertEquals(l.toString(), code, AppLanguage.modernCode(Locale.forLanguageTag(o!!.texts.strings.getValue("ui_locale")).language))
+        }
+    }
+
+    /** 中文里挨着汉字的逗号、分号、冒号、问号、叹号、括号用全角;网址和地址模板(带 // 或 @ 的一截、http(s))照原样。 */
+    @Test
+    fun chineseUsesFullWidthPunctuation() {
+        val han = "\\u4e00-\\u9fff"
+        val halfNextToHan = Regex("[$han][,;:?!()]|[,;:?!()][$han]")
+        val address = Regex("\\S*(//|@)\\S*|[A-Za-z]+\\([A-Za-z]+\\)")
+        fun bad(texts: ResFileTexts) = (texts.strings + texts.plurals.flatMap { (k, forms) -> forms.map { (q, v) -> "$k/$q" to v } })
+            .filter { (_, v) -> halfNextToHan.containsMatchIn(address.replace(v, " ")) }.keys
+        assertEquals(emptySet<String>(), bad(zh))
+        assertEquals(emptySet<String>(), bad(hant))
+    }
+
+    @Test
+    fun englishHasNoChineseLeftOver() {
+        val cjk = Regex("[\\u4e00-\\u9fff]")
+        val left = en.strings.filter { (k, v) -> k !in fixed && cjk.containsMatchIn(v) }.keys +
             en.plurals.filter { (_, forms) -> forms.values.any(cjk::containsMatchIn) }.keys
         assertEquals(emptySet<String>(), left)
     }
@@ -73,11 +164,39 @@ class StringResourcesTest {
         assertEquals(AppLanguage.SimplifiedChinese, AppLanguage.fromTag("zh-Hans") { "Hant" })
         assertEquals(AppLanguage.English, of("en"))
         assertEquals(AppLanguage.English, of("fr-FR"))
+        assertEquals(AppLanguage.Arabic, of("ar"))
+        assertEquals(AppLanguage.Arabic, of("ar-MA"))
+        assertEquals(AppLanguage.Persian, of("fa-IR"))
+        // 维吾尔语:明写 Latn 才是拉丁维文,其余(含只写地区)是阿拉伯维文
+        assertEquals(AppLanguage.Uyghur, of("ug"))
+        assertEquals(AppLanguage.Uyghur, of("ug-CN"))
+        assertEquals(AppLanguage.Uyghur, of("ug-Arab-CN"))
+        assertEquals(AppLanguage.UyghurLatin, of("ug-Latn"))
+        assertEquals(AppLanguage.UyghurLatin, of("ug-Latn-CN"))
+        assertEquals(AppLanguage.Vietnamese, of("vi-VN"))
+        // 其他语言只看语言代码,地区不管
+        assertEquals(AppLanguage.Japanese, of("ja-JP"))
+        assertEquals(AppLanguage.Portuguese, of("pt-PT"))
+        assertEquals(AppLanguage.Portuguese, of("pt-BR"))
+        assertEquals(AppLanguage.Spanish, of("es-419"))
+        // 印尼语:现行代码和安卓 Locale 还在用的旧代码都认
+        assertEquals(AppLanguage.Indonesian, of("id-ID"))
+        assertEquals(AppLanguage.Indonesian, of("in-ID"))
+    }
+
+    @Test
+    fun spokenTagKeepsSystemLanguageWhenFollowingSystem() {
+        val hebrew = Locale.forLanguageTag("he-IL")
+        // 选定语言照旧给它的标签
+        assertEquals("en", AppLanguage.spokenTag(AppLanguage.English, hebrew))
+        assertEquals("zh-Hans", AppLanguage.spokenTag(AppLanguage.SimplifiedChinese, hebrew))
+        // 跟随系统时直接用系统语言:希伯来语界面没有译文,但说话标签仍是希伯来语,不再落回英语
+        assertEquals("he-IL", AppLanguage.spokenTag(AppLanguage.System, hebrew))
+        assertEquals("en-US", AppLanguage.spokenTag(AppLanguage.System, Locale.forLanguageTag("en-US")))
     }
 
     @Test
     fun eachLanguageHasItsOwnTag() {
-        assertEquals(listOf(null, "zh-Hans", "zh-Hant", "en"), AppLanguage.entries.map { it.tag })
         for (l in AppLanguage.entries) assertEquals(l, AppLanguage.fromTag(l.tag) { "Hans" })
     }
 

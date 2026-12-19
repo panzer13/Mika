@@ -13,11 +13,13 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.wangzan101.mika.ui.theme.MikaTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -46,6 +48,23 @@ class CapsuleContentTest {
         compose.onNodeWithText("在搜牙膏").assertDoesNotExist()
         compose.onNodeWithTag("capsule-ball").performClick()
         assertEquals(listOf("open"), clicks)
+    }
+
+    /** 点一下出扇形的样子(空闲、干活中):读屏说「展开入口」;要你处理时照旧「展开看这件事」。 */
+    @Test fun tapSaysItOpensShortcuts() {
+        var view by mutableStateOf(CapsuleView.Shown(CapsuleKind.Idle, ""))
+        compose.setContent {
+            MikaTheme(dark = false, reduceMotion = true) { CapsuleContent(view, {}, {}, {}) }
+        }
+        fun labels() = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsActions.OnClick)).fetchSemanticsNodes()
+            .map { it.config[SemanticsActions.OnClick].label }
+        assertEquals(listOf("展开入口"), labels())
+        view = CapsuleView.Shown(CapsuleKind.Running, "在搜牙膏", count = 1, runKey = "a", conversationId = "c")
+        compose.waitForIdle()
+        assertEquals(listOf("展开入口"), labels())
+        view = CapsuleView.Shown(CapsuleKind.NeedConfirm, "要你同意", count = 1, runKey = "a", conversationId = "c", pill = true)
+        compose.waitForIdle()
+        assertEquals(listOf("展开看这件事"), labels())
     }
 
     @Test fun eachBallStateShowsItsMarks() {
@@ -109,7 +128,7 @@ class CapsuleContentTest {
         view = view.copy(pill = false)
         compose.waitForIdle()
         val ball = compose.onNodeWithTag("capsule-ball").getBoundsInRoot()
-        assert(ball.width < wide) { "ball should be narrower: ${ball.width} vs $wide" }
+        assertTrue("ball should be narrower: ${ball.width} vs $wide", ball.width < wide)
         assertEquals(ball.height.value, ball.width.value, 1f)
         compose.onNodeWithTag("capsule-badge", useUnmergedTree = true).assertIsDisplayed()
     }
@@ -135,7 +154,7 @@ class CapsuleContentTest {
         view = view.copy(widthEpoch = 2)
         compose.waitForIdle()
         val narrow = compose.onNodeWithTag("capsule").getBoundsInRoot().width
-        assert(narrow < wide) { "new epoch should re-fit: $narrow vs $wide" }
+        assertTrue("new epoch should re-fit: $narrow vs $wide", narrow < wide)
     }
 
     /** 一颗淡下去时外圈和角标照样在;读屏时能「移到屏幕另一边」。 */

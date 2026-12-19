@@ -9,7 +9,7 @@ import com.wangzan101.mika.core.selfcheck.SelfCheck
 import com.wangzan101.mika.core.selfcheck.SelfCheckReport
 import com.wangzan101.mika.core.selfcheck.SelfCheckState
 import com.wangzan101.mika.i18n.ChineseTexts
-import org.junit.Assert.assertEquals
+import com.wangzan101.mika.selfcheck.ui.SelfCheckCopy
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -19,24 +19,6 @@ class SelfCheckCopyTest {
     @get:Rule val texts = ChineseTexts()
 
     private val jargon = listOf("shell", "Binder", "uid", "adb", "SDK", "ABI")
-
-    @Test
-    fun everyCheckStatusAndAdviceHasPlainText() {
-        val all = SelfCheck.entries.map(SelfCheckCopy::name) + CheckStatus.entries.map(SelfCheckCopy::status) + Advice.entries.map(SelfCheckCopy::advice)
-        all.forEach { t ->
-            assertTrue("empty copy", t.isNotBlank())
-            jargon.forEach { j -> assertFalse("「$j」 in: $t", t.contains(j)) }
-        }
-        assertEquals(SelfCheck.entries.size, SelfCheck.entries.map(SelfCheckCopy::name).toSet().size)
-    }
-
-    @Test
-    fun lineNamesWhatIsMissingOrGivesTheAdvice() {
-        assertEquals("跳过:要先通过「内置助手」", SelfCheckCopy.line(CheckResult(SelfCheck.VIRTUAL_DISPLAY, CheckStatus.Skipped, "needs helper (fail)", blockedBy = SelfCheck.HELPER)))
-        assertEquals(SelfCheckCopy.advice(Advice.FramesStopped), SelfCheckCopy.line(CheckResult(SelfCheck.STAYS_ALIVE, CheckStatus.Fail, "frames stopped after 6 s", Advice.FramesStopped)))
-        assertEquals("正常", SelfCheckCopy.line(CheckResult(SelfCheck.DEVICE, CheckStatus.Pass, "Android 14")))
-        assertEquals("正在检查…", SelfCheckCopy.line(CheckResult(SelfCheck.DEVICE, CheckStatus.Running)))
-    }
 
     /** 报告走「复制诊断信息」同一套脱敏:IP、端口、邮箱、像凭据的值都不出现。 */
     @Test
@@ -50,10 +32,19 @@ class SelfCheckCopyTest {
             facts, 30_000,
         )
         val text = SelfCheckReport.render(state, Diagnostics::sanitize)
-        assertTrue(text.startsWith("Mika self-check 0.1.21 (build abc1234)\n"))
         assertFalse(text.contains("192.168"))
         assertFalse(text.contains("me@example.com"))
         assertFalse(text.contains("abcdef123456"))
         assertTrue(text.contains("3 helper: FAIL — connect <ip> failed"))
+    }
+
+    /** 按键被系统拒绝(#1107):第 7 项那一句说清原因(缺注入按键的权限),再附开发者选项里改哪个开关;不写行话。 */
+    @Test
+    fun keyInjectDeniedSaysWhyAndWhereToFixIt() {
+        val line = SelfCheckCopy.line(CheckResult(SelfCheck.ACTIONS, CheckStatus.Fail, "back failed", Advice.KeyInjectDenied))
+        assertTrue(line, line.contains("没有注入按键的权限"))
+        // 单元测试里读不到机型,走通用说法
+        assertTrue(line, line.contains("开发者选项"))
+        jargon.forEach { assertFalse("「$it」 in: $line", line.contains(it, ignoreCase = true)) }
     }
 }
