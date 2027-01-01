@@ -22,6 +22,66 @@ import kotlin.coroutines.EmptyCoroutineContext
 class ProjectDeleterTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun indexSnapshotDuringMemberDeletionCanBeReopenedAndRetried() {
+        val dir = tmp.newFolder("projects")
+        val projects = ProjectStore(dir)
+        val project = projects.create("test").getOrThrow()
+        val snapshot = tmp.newFolder("interrupted")
+        assertTrue(projects.deleteWithMembers(project.id) {
+            // 模拟进程在成员尚未删完时退出，重启只能看到这一刻的文件。
+            assertTrue(dir.copyRecursively(snapshot))
+        })
+        assertNull(ProjectStore(dir).get(project.id))
+
+        val restarted = ProjectStore(snapshot)
+        assertEquals(project, restarted.get(project.id))
+        var retried = false
+        assertTrue(restarted.deleteWithMembers(project.id) { retried = true })
+        assertTrue(retried)
+        assertNull(ProjectStore(snapshot).get(project.id))
+    }
+
+    @Test fun failedMemberDeletionKeepsTheProjectOnDisk() {
+        val dir = tmp.newFolder("projects")
+        val projects = ProjectStore(dir)
+        val p = projects.create("test").getOrThrow()
+        assertTrue(runCatching { projects.deleteWithMembers(p.id) { error("failed member") } }.isFailure)
+        assertEquals(p, projects.get(p.id))
+        assertEquals(p, ProjectStore(dir).get(p.id))
+    }
+
+    @Test fun failedProjectWritePreservesMembersAndWorkspaceForRetry() = runTest {
+        val dir = tmp.newFolder("projects")
+        val projects = ProjectStore(dir)
+        val p = projects.create("test").getOrThrow()
+        val conversations = ConversationStore(tmp.newFolder("chats"))
+        conversations.append("member", Turn("q", "a", "succeeded"))
+        conversations.setProject("member", p.id)
+        val calls = mutableListOf<String>()
+        val deleter = ProjectDeleter(
+            projects, conversations, MutableStateFlow(emptyList()), {}, { emptyList() },
+            deleteProjectWorkspace = { calls += "workspace" }, io = EmptyCoroutineContext,
+            forgetRemoteTasks = { calls += it }, onDeleted = { _, _ -> calls += "done" },
+        )
+        val index = dir.resolve("projects-v1.json")
+        val backup = dir.resolve("saved")
+        assertTrue(index.renameTo(backup))
+        assertTrue(index.mkdir())
+        index.resolve("block").writeText("block replacement")
+        assertTrue(runCatching { deleter.delete(p.id) }.isFailure)
+        assertEquals(p, projects.get(p.id))
+        assertEquals(p.id, conversations.projectId("member"))
+        assertEquals("q", conversations.turns("member").single().userText)
+        assertTrue(calls.isEmpty())
+
+        assertTrue(index.resolve("block").delete())
+        assertTrue(index.delete())
+        assertTrue(backup.renameTo(index))
+        deleter.delete(p.id)
+        assertEquals(listOf("member", "workspace", "done"), calls)
+        assertNull(projects.get(p.id))
+    }
+
     @Test fun projectDeletionIncludesHiddenChildrenOnlyWhenTheyBelongToTheProject() = runTest {
         val projects = ProjectStore(tmp.newFolder("projects"))
         val dir = tmp.newFolder("chats")

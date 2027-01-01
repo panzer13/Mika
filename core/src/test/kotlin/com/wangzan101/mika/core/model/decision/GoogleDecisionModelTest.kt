@@ -14,6 +14,9 @@ import com.wangzan101.mika.core.learn.replay.RouteChoice
 import com.wangzan101.mika.core.learn.replay.RouteMatcher
 import com.wangzan101.mika.core.learn.replay.RouteStore
 import com.wangzan101.mika.core.model.usage.RunUsageTally
+import com.wangzan101.mika.core.net.MOCK_LOOPBACK
+import com.wangzan101.mika.core.net.loopbackUrl
+import com.wangzan101.mika.core.net.startOnLoopback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -57,7 +60,7 @@ class GoogleDecisionModelTest {
     private val key = "AIzaSy-test-google-decision-key"
 
     @Before fun start() {
-        server.start()
+        server.startOnLoopback()
     }
 
     @After fun stop() {
@@ -75,11 +78,11 @@ class GoogleDecisionModelTest {
         onUsage: (Usage?, Int) -> Unit = { _, _ -> },
     ): GoogleDecisionModel {
         clients += http
-        return GoogleDecisionModel(server.url(path).toString(), key, model, http, onUsage)
+        return GoogleDecisionModel(server.loopbackUrl(path).toString(), key, model, http, onUsage)
     }
 
     private fun choiceResponse(extra: String = "", applicability: String = "") = """{
-        "model":"gemini-decision-1",
+        "model":"gemini-decision-2",
         "answers":{
           "choice":{"type":"choice","choice":"open","probabilities":{"open":0.9,"chat":0.06,"clarify":0.04},"confidence":0.85}$applicability
         },
@@ -105,7 +108,7 @@ class GoogleDecisionModelTest {
     @Test fun sendsGoogleApiKeyHeaderAndNativeInputQuestionsShape() = runBlocking {
         enqueue(choiceResponse())
         val answer = model().choose(state, "Classify the request", options, null)
-        assertEquals(DecisionChoice("open", 0.9), answer)
+        assertEquals(DecisionChoice("open", 0.9, confidence = 0.85), answer)
 
         val request = server.takeRequest(2, TimeUnit.SECONDS)!!
         assertEquals("POST", request.method)
@@ -117,7 +120,7 @@ class GoogleDecisionModelTest {
 
         val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
         assertEquals(setOf("model", "input", "questions"), body.keys)
-        assertEquals("gemini-decision-1", body["model"]!!.jsonPrimitive.content)
+        assertEquals("gemini-decision-2", body["model"]!!.jsonPrimitive.content)
         assertTrue(body["input"]!!.jsonPrimitive.isString)
         assertEquals(state.toString(), body["input"]!!.jsonPrimitive.content)
 
@@ -132,7 +135,7 @@ class GoogleDecisionModelTest {
     @Test fun stringInputIsUnwrappedAndApplicabilityUsesNoul() = runBlocking {
         enqueue(choiceResponse(applicability = ""","applicable":{"type":"noul","noul":0.96,"confidence":0.9}"""))
         val answer = model().choose(JsonPrimitive("Open notes"), "Pick a route", options, "Is any option applicable?")
-        assertEquals(DecisionChoice("open", 0.9, 0.96), answer)
+        assertEquals(DecisionChoice("open", 0.9, 0.96, confidence = 0.85), answer)
 
         val body = Json.parseToJsonElement(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()).jsonObject
         assertEquals("Open notes", body["input"]!!.jsonPrimitive.content)
@@ -245,6 +248,34 @@ class GoogleDecisionModelTest {
         assertEquals(DecisionAnswer.Noul(0.75, null), thousandResult["q1000"])
     }
 
+    @Test fun boundaryProbabilitiesZeroAndOnePassCleanlyWithConfidence() = runBlocking {
+        enqueue(
+            """{
+                "model":"gemini-decision-2",
+                "answers":{
+                    "choice":{"type":"choice","choice":"open","probabilities":{"open":1.0,"chat":0.0,"clarify":0.0},"confidence":1.0},
+                    "applicable":{"type":"noul","noul":0.0,"confidence":0.0}
+                },
+                "usage":{"total_input_tokens":40}
+            }""",
+        )
+        val zeroApplicable = model().choose(state, "Pick", options, "Applicable?")
+        assertEquals(DecisionChoice("open", 1.0, 0.0, confidence = 1.0), zeroApplicable)
+
+        enqueue(
+            """{
+                "model":"gemini-decision-2",
+                "answers":{
+                    "choice":{"type":"choice","choice":"open","probabilities":{"open":1.0,"chat":0.0,"clarify":0.0},"confidence":0.99},
+                    "applicable":{"type":"noul","noul":1.0,"confidence":1.0}
+                },
+                "usage":{"total_input_tokens":40}
+            }""",
+        )
+        val fullApplicable = model().choose(state, "Pick", options, "Applicable?")
+        assertEquals(DecisionChoice("open", 1.0, 1.0, confidence = 0.99), fullApplicable)
+    }
+
     @Test fun rejectsInvalidResponsesWithoutLeakingSecrets() = runBlocking {
         val valid = choiceResponse()
         val invalidBodies = listOf(
@@ -277,7 +308,7 @@ class GoogleDecisionModelTest {
     @Test fun rejectsAiPlatformEndpointsAndInvalidCredentialsWithoutRequests() = runBlocking {
         val aiPlatformEndpoints = listOf(
             "https://aiplatform.googleapis.com/v1/decisions",
-            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/gemini-decision-1:decide",
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/gemini-decision-2:decide",
         )
         for (endpoint in aiPlatformEndpoints) {
             val error = failure { GoogleDecisionModel(endpoint, key) }
@@ -286,11 +317,11 @@ class GoogleDecisionModelTest {
             noSecrets(error)
         }
         for (badKey in listOf("", "   ", "$key\nX-Injected: private-request-body", "bad key")) {
-            val error = failure { GoogleDecisionModel(server.url("/v1beta/decisions").toString(), badKey) }
+            val error = failure { GoogleDecisionModel(server.loopbackUrl("/v1beta/decisions").toString(), badKey) }
             assertTrue(error is DecisionError.InvalidRequest)
             noSecrets(error)
         }
-        val blankModelError = failure { GoogleDecisionModel(server.url("/v1beta/decisions").toString(), key, " ") }
+        val blankModelError = failure { GoogleDecisionModel(server.loopbackUrl("/v1beta/decisions").toString(), key, " ") }
         assertTrue(blankModelError is DecisionError.InvalidRequest)
         assertEquals(0, server.requestCount)
     }
@@ -308,7 +339,7 @@ class GoogleDecisionModelTest {
             }
             noSecrets(error)
         }
-        server.enqueue(MockResponse().setResponseCode(307).addHeader("Location", server.url("/redirected")))
+        server.enqueue(MockResponse().setResponseCode(307).addHeader("Location", server.loopbackUrl("/redirected")))
         val redirectError = failure { decision.choose(state, "Choose", options, null) }
         assertEquals(307, (redirectError as DecisionError.Http).status)
         assertEquals(7, server.requestCount)
@@ -337,7 +368,7 @@ class GoogleDecisionModelTest {
         val rejected = mutableListOf<Pair<String, Int>>()
         val client = OkHttpClient().also { clients += it }
         val decision = GoogleDecisionModel(
-            server.url("/v1beta/decisions").toString(), key, DecisionConfig.GOOGLE_MODEL, client,
+            server.loopbackUrl("/v1beta/decisions").toString(), key, DecisionConfig.GOOGLE_MODEL, client,
             keySupplier = { if (seen++ == 0) "AIza-bad" else "AIza-good" },
             keyLedger = { bad, _, status -> rejected += bad to status },
         )
@@ -347,7 +378,7 @@ class GoogleDecisionModelTest {
         )
         enqueue(choiceResponse())
 
-        assertEquals(DecisionChoice("open", 0.9), decision.choose(state, "Choose", options, null))
+        assertEquals(DecisionChoice("open", 0.9, confidence = 0.85), decision.choose(state, "Choose", options, null))
         assertEquals(listOf("AIza-bad" to 401), rejected)
         assertEquals(2, server.requestCount)
         assertEquals("AIza-bad", server.takeRequest(2, TimeUnit.SECONDS)!!.getHeader("x-goog-api-key"))
@@ -355,13 +386,13 @@ class GoogleDecisionModelTest {
     }
 
     private fun noAccessBody() =
-        """{"error":{"code":403,"message":"Your project does not have access to the model gemini-decision-1.","status":"PERMISSION_DENIED"}}"""
+        """{"error":{"code":403,"message":"Your project does not have access to the model gemini-decision-2.","status":"PERMISSION_DENIED"}}"""
 
     private fun pooled(rejected: MutableList<Pair<String, Int>>): GoogleDecisionModel {
         var seen = 0
         val client = OkHttpClient().also { clients += it }
         return GoogleDecisionModel(
-            server.url("/v1beta/decisions").toString(), key, DecisionConfig.GOOGLE_MODEL, client,
+            server.loopbackUrl("/v1beta/decisions").toString(), key, DecisionConfig.GOOGLE_MODEL, client,
             keySupplier = { if (seen++ == 0) "AIza-first" else "AIza-second" },
             keyLedger = { bad, _, status -> rejected += bad to status },
         )
@@ -377,7 +408,7 @@ class GoogleDecisionModelTest {
         enqueue(noAccessBody(), 403)
         enqueue(choiceResponse())
 
-        assertEquals(DecisionChoice("open", 0.9), decision.choose(state, "Choose", options, null))
+        assertEquals(DecisionChoice("open", 0.9, confidence = 0.85), decision.choose(state, "Choose", options, null))
         assertTrue("不该记账:$rejected", rejected.isEmpty())
         assertEquals(2, server.requestCount)
         assertEquals("AIza-first", server.takeRequest(2, TimeUnit.SECONDS)!!.getHeader("x-goog-api-key"))
@@ -408,7 +439,7 @@ class GoogleDecisionModelTest {
         )
         enqueue(choiceResponse())
 
-        assertEquals(DecisionChoice("open", 0.9), decision.choose(state, "Choose", options, null))
+        assertEquals(DecisionChoice("open", 0.9, confidence = 0.85), decision.choose(state, "Choose", options, null))
         assertEquals(listOf("AIza-first" to 401), rejected)
         assertEquals(2, server.requestCount)
         assertEquals("AIza-first", server.takeRequest(2, TimeUnit.SECONDS)!!.getHeader("x-goog-api-key"))
@@ -455,7 +486,7 @@ class GoogleDecisionModelTest {
     @Test fun preservesHttpProxyBoundsTimeoutAndPropagatesCancellation() = runBlocking {
         enqueue(choiceResponse())
         val proxyHttp = OkHttpClient.Builder()
-            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(server.hostName, server.port)))
+            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(MOCK_LOOPBACK, server.port)))
             .build().also(clients::add)
         val proxied = GoogleDecisionModel("http://127.0.0.2:8123/v1beta/decisions", key, DecisionConfig.GOOGLE_MODEL, proxyHttp)
         assertEquals("open", proxied.choose(state, "Choose", options, null).choice)

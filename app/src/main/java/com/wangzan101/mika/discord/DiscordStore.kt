@@ -33,9 +33,13 @@ data class DiscordAccount(
 private data class DiscordState(
     /** 每个对话最近一条用户消息:回复时引用它,让回复挂在那条消息下面。 */
     val recentSources: Map<String, String> = emptyMap(),
+    val dmStoppedThrough: String? = null,
     val pending: List<PendingChannelMessage> = emptyList(),
     val acknowledgedMessages: List<String> = emptyList(),
     val dmHistoryCursor: String? = null,
+    val pendingHistoryFrom: String? = null,
+    /** 只在补收未完成时保留私信标识，避免滚动去重记录淘汰后重复投递。 */
+    val pendingHistorySeen: Set<String> = emptySet(),
 ) {
     fun ledger() = ChannelLedger(pending, acknowledgedMessages)
     fun with(ledger: ChannelLedger) = copy(pending = ledger.pending, acknowledgedMessages = ledger.acknowledged)
@@ -98,7 +102,8 @@ class DiscordStore internal constructor(
         return isOwner(peer.peerId, peer.threadId)
     }
 
-    @Synchronized fun hasMessage(messageId: String): Boolean = state.ledger().has(messageId)
+    @Synchronized fun hasMessage(messageId: String): Boolean =
+        messageId in state.pendingHistorySeen || state.ledger().has(messageId)
 
     @Synchronized fun rememberSource(peer: ChannelPeer, messageId: String) {
         writeState(state.copy(recentSources = state.recentSources + (peerKey(peer) to messageId)))
@@ -110,20 +115,42 @@ class DiscordStore internal constructor(
     @Synchronized fun journal(entry: PendingChannelMessage): Boolean {
         if (!accepts(entry.peer) || hasMessage(entry.messageId)) return false
         val dmCursor = if (entry.peer.group == null) latestMessageId(state.dmHistoryCursor, entry.messageId) else state.dmHistoryCursor
-        writeState(state.copy(dmHistoryCursor = dmCursor).with(state.ledger().journal(entry)))
+        val seen = if (state.pendingHistoryFrom != null && entry.peer.group == null) {
+            state.pendingHistorySeen + entry.messageId
+        } else state.pendingHistorySeen
+        writeState(state.copy(dmHistoryCursor = dmCursor, pendingHistorySeen = seen).with(state.ledger().journal(entry)))
         return true
     }
 
     @Synchronized fun pending(): List<PendingChannelMessage> = state.pending
 
-    /** 主人私信里已落盘的最大消息编号,频道消息不会推进私信补收。 */
-    @Synchronized fun catchUpCursor(): String? = state.dmHistoryCursor
+    @Synchronized internal fun alreadyStopped(messageId: String): Boolean =
+        state.dmStoppedThrough?.let { messageId.toULongOrNull() != null && MESSAGE_ORDER.compare(messageId, it) <= 0 } == true
+
+    /** 未补完时从原位置重试，实时私信仍可推进已落盘的最大消息编号。 */
+    @Synchronized fun catchUpCursor(): String? = state.pendingHistoryFrom ?: state.dmHistoryCursor
+
+    @Synchronized internal fun beginCatchUp(account: DiscordAccount): String? {
+        if (current() != account) return null
+        val after = catchUpCursor() ?: return null
+        if (state.pendingHistoryFrom == null) writeState(state.copy(pendingHistoryFrom = after))
+        return after
+    }
+
+    @Synchronized internal fun completeCatchUp(account: DiscordAccount, after: String) {
+        if (current() == account && state.pendingHistoryFrom == after) {
+            writeState(state.copy(pendingHistoryFrom = null, pendingHistorySeen = emptySet()))
+        }
+    }
 
     @Synchronized fun acknowledge(messageId: String, privateMessage: Boolean = false) {
         val dmCursor = if (privateMessage) latestMessageId(state.dmHistoryCursor, messageId) else state.dmHistoryCursor
         val ledger = state.ledger()
         if (dmCursor == state.dmHistoryCursor && ledger.settled(listOf(messageId))) return
-        writeState(state.copy(dmHistoryCursor = dmCursor).with(ledger.acknowledge(listOf(messageId))))
+        // 和确认一起保存，进程重启后也不能重新启动停止指令之前的离线任务。
+        val stopped = messageId.toULongOrNull() != null && state.pending.any { it.messageId == messageId && it.stopsDirectMessages() }
+        val stop = if (stopped) latestMessageId(state.dmStoppedThrough, messageId) else state.dmStoppedThrough
+        writeState(state.copy(dmHistoryCursor = dmCursor, dmStoppedThrough = stop).with(ledger.acknowledge(listOf(messageId))))
     }
 
     @Synchronized fun clear() {

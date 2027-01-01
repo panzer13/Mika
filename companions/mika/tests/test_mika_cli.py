@@ -66,7 +66,8 @@ def api(respond=None):
                     mime = extra.pop(key)
             self.send_response(code)
             self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(len(raw)))
+            if not any(key.lower() == "transfer-encoding" for key in extra):
+                self.send_header("Content-Length", str(extra.pop("Content-Length", len(raw))))
             for name, header_value in extra.items():
                 self.send_header(name, header_value)
             self.end_headers()
@@ -382,6 +383,32 @@ else:
             self.assertEqual(1, result.returncode)
             self.assertEqual("conflict", body["error"]["code"])
             self.assertEqual(1, len([c for c in server.calls if c[0] == "POST"]))
+
+    def test_dropped_chunked_error_body_keeps_http_status_and_structured_json(self):
+        # A relay might send response headers, then lose its connection while
+        # streaming the error body. HTTPError.read() raises IncompleteRead here.
+        broken = b"20\r\n" + b'{"error":'
+        for command, status, path, expected, exit_code in (
+            (("status", "t1"), 404, "/api/v1/tasks/t1", "http_error", 1),
+            (("status", "t1"), 429, "/api/v1/tasks/t1", "http_error", 1),
+            (("cancel", "t1"), 400, "/api/v1/tasks/t1/cancel", "http_error", 1),
+            (("cancel", "t1"), 503, "/api/v1/tasks/t1/cancel", "outcome_unknown", 4),
+        ):
+            with self.subTest(command=command, status=status):
+                def respond(method, request_path, body):
+                    if request_path == path:
+                        return status, broken, {"Transfer-Encoding": "chunked"}
+                    return None
+
+                with api(respond) as phone:
+                    result, _ = self.invoke("task", *command, server=phone, parse=False)
+                    self.assertEqual(exit_code, result.returncode, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    error = json.loads(result.stdout)["error"]
+                    self.assertEqual(expected, error["code"])
+                    if expected == "http_error":
+                        self.assertEqual(status, error["http_status"])
+                    self.assertEqual(1, sum(call[1] == path for call in phone.calls))
 
     def test_wait_surfaces_an_existing_question_or_phone_handoff_immediately(self):
         for state in ["waiting_for_answer", "waiting_on_phone"]:
@@ -1009,6 +1036,22 @@ else:
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual(payload, result.stdout)
             self.assertEqual([("GET", "/api/v1", None), ("GET", "/api/v1/tasks/t1/export?events=jsonl", None)], server.calls)
+
+    def test_events_export_rejects_incomplete_response_ending_at_a_record_boundary(self):
+        header = {key: value for key, value in EXPORT.items() if key != "events"}
+        prefix = (json.dumps(header) + '\n{"type":"task_started"}\n').encode()
+        full_size = len(prefix + b'{"type":"task_completed"}\n')
+
+        def respond(method, path, body):
+            if path == "/api/v1":
+                return 200, DISCOVERY_EXPORT, {}
+            return 200, prefix, {"Content-Type": "application/x-ndjson", "Content-Length": str(full_size)}
+
+        with api(respond) as server:
+            result, _ = self.invoke("task", "export", "t1", "--events", server=server, parse=False)
+            self.assertEqual(2, result.returncode, result.stdout)
+            self.assertEqual("connection", json.loads(result.stdout)["error"]["code"])
+            self.assertNotIn("task_started", result.stdout)
 
     def test_events_flag_rejects_malformed_json_after_valid_header(self):
         header = {key: value for key, value in EXPORT.items() if key != "events"}

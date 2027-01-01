@@ -41,6 +41,7 @@ import com.wangzan101.mika.ui.components.RowChevron
 import com.wangzan101.mika.ui.components.RowValue
 import com.wangzan101.mika.voice.VoicePlayback
 import com.wangzan101.mika.voice.VoicePlayer
+import com.wangzan101.mika.voice.model.VoiceCatalogSnapshot
 import com.wangzan101.mika.voice.model.VoiceModelEnvironment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -58,12 +59,27 @@ fun VoiceModelScreen(store: ProviderStore, onBack: () -> Unit, onAsk: (VendorDir
     val context = LocalContext.current
     val settings = VoiceSettings.get(context)
     val voiceModels = remember { VoiceModelEnvironment.get(context) }
-    if (voiceModels.tts.migrated) {
-        ReadAloudPage(voiceModels, settings, store, onBack, onAsk)
-    } else {
-        VoiceModelContent(store, settings, onBack = onBack)
+    val catalog by voiceModels.catalog.state.collectAsState()
+    when (readAloudDestination(catalog)) {
+        ReadAloudDestination.Legacy -> VoiceModelContent(store, settings, onBack = onBack)
+        ReadAloudDestination.Repair -> VoiceCatalogScreen(voiceModels, onBack)
+        ReadAloudDestination.Models -> ReadAloudPage(voiceModels, settings, store, onBack, onAsk)
     }
 }
+
+internal enum class ReadAloudDestination { Legacy, Repair, Models }
+
+internal fun readAloudDestination(catalog: VoiceCatalogSnapshot) = when {
+    !catalog.legacyMigrationComplete -> ReadAloudDestination.Legacy
+    catalogNeedsRepair(catalog) -> ReadAloudDestination.Repair
+    else -> ReadAloudDestination.Models
+}
+
+/**
+ * 目录已迁移、却读不出来：旧设置的投影可以供运行时用，但目录修复前不能写入选择
+ * （[com.wangzan101.mika.voice.model.VoiceCatalogStore.commit] 会直接抛）。会写目录的语音页遇到这种目录都先去修复，见 [VoiceCatalogScreen]。
+ */
+internal fun catalogNeedsRepair(catalog: VoiceCatalogSnapshot): Boolean = catalog.legacyMigrationComplete && catalog.error != null
 
 @Composable
 internal fun VoiceModelContent(store: ProviderStore, settings: VoiceSettings, onBack: () -> Unit) {

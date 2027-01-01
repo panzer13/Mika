@@ -9,7 +9,10 @@ import com.wangzan101.mika.cap.sandbox.AttachmentLimits
 import com.wangzan101.mika.cap.sandbox.Attachments
 import com.wangzan101.mika.cap.sandbox.ImportResult
 import com.wangzan101.mika.cap.sandbox.JVM_GATE
+import com.wangzan101.mika.cap.sandbox.SandboxDirs
 import com.wangzan101.mika.cap.sandbox.SharedFile
+import com.wangzan101.mika.cap.sandbox.WorkspaceKey
+import com.wangzan101.mika.chat.AndroidBranchWorkspace
 import com.wangzan101.mika.chat.BranchCopyResult
 import com.wangzan101.mika.chat.BranchOrigin
 import com.wangzan101.mika.chat.BranchWorkspace
@@ -25,6 +28,10 @@ import com.wangzan101.mika.chat.SharedDraftStore
 import com.wangzan101.mika.task.ConfirmationNotifier
 import com.wangzan101.mika.core.agent.FailKind
 import com.wangzan101.mika.core.agent.GateReason
+import com.wangzan101.mika.core.agent.GeneratedAudio
+import com.wangzan101.mika.core.agent.GeneratedPhoto
+import com.wangzan101.mika.core.agent.GeneratedVideo
+import com.wangzan101.mika.core.workspace.SandboxTree
 import com.wangzan101.mika.core.agent.QuoteMessage
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.R
@@ -853,6 +860,71 @@ class ChatViewModelTest {
         assertEquals(1, vm.ui.value.attachments.size)
     }
 
+    @Test fun savedStateRestoresProjectOfCurrentAndParkedDraftsBeforeFirstSend() = runTest {
+        val chatDir = tmp.newFolder("chats")
+        val projectDir = tmp.newFolder("projects")
+        val projects = com.wangzan101.mika.chat.ProjectStore(projectDir)
+        val first = projects.create("项目一").getOrThrow()
+        val second = projects.create("项目二").getOrThrow()
+        val original = ChatViewModel(backgroundScope, state, stage, actions, ConversationStore(chatDir),
+            projectStore = projects).also { runCurrent() }
+        original.newConversation(first.id)
+        original.input("稍后发送")
+        val parked = original.ui.value.conversationId!!
+        original.newConversation(second.id)
+        original.input("当前草稿")
+        val current = original.ui.value.conversationId!!
+        val saved = original.saveDraftTexts()
+
+        val chats = ConversationStore(chatDir)
+        val reopened = com.wangzan101.mika.chat.ProjectStore(projectDir)
+        val resolver = com.wangzan101.mika.chat.WorkspaceResolver(chats, reopened)
+        val restored = ChatViewModel(backgroundScope, state, stage, actions, chats,
+            projectStore = reopened, workspaceResolver = resolver).also { runCurrent() }
+        restored.restoreDraftTexts(saved)
+
+        assertEquals("当前草稿", restored.ui.value.input)
+        assertEquals(second.id, restored.ui.value.projectId)
+        assertEquals(second.id, resolver.projectIdOf(current))
+        assertEquals(first.id, resolver.projectIdOf(parked))
+        assertNull(chats.projectId(parked))
+        restored.openConversation(parked)
+        assertEquals("稍后发送", restored.ui.value.input)
+        assertEquals(first.id, restored.ui.value.projectId)
+        assertTrue(restored.send("稍后发送", ok))
+        assertEquals(first.id, chats.projectId(parked))
+    }
+
+    @Test fun savedStateIgnoresDeletedProjectAndRespectsExistingBindingAndLegacyText() = runTest {
+        val chats = ConversationStore(tmp.newFolder())
+        val projects = com.wangzan101.mika.chat.ProjectStore(tmp.newFolder())
+        val original = projects.create("原项目").getOrThrow()
+        val bound = projects.create("已绑定").getOrThrow()
+        fun fresh() = ChatViewModel(backgroundScope, state, stage, actions, chats, projectStore = projects,
+            workspaceResolver = com.wangzan101.mika.chat.WorkspaceResolver(chats, projects)).also { runCurrent() }
+        val old = fresh()
+        old.newConversation(original.id)
+        old.input("文字")
+        val id = old.ui.value.conversationId!!
+        val saved = old.saveDraftTexts()
+        assertTrue(projects.delete(original.id))
+
+        val restored = fresh()
+        restored.restoreDraftTexts(saved)
+        assertEquals("文字", restored.ui.value.input)
+        assertNull(restored.ui.value.projectId)
+        assertNull(restored.workspaceResolver!!.projectIdOf(id))
+
+        assertTrue(chats.setProject(id, bound.id))
+        val rebound = fresh()
+        rebound.restoreDraftTexts(saved)
+        assertEquals(bound.id, rebound.ui.value.projectId)
+        val legacy = fresh()
+        legacy.restoreDraftTexts(listOf(id, id, "旧版文字"))
+        assertEquals("旧版文字", legacy.ui.value.input)
+        assertEquals(bound.id, legacy.ui.value.projectId)
+    }
+
     @Test fun androidSavedStateRestoresTextsButDoesNotOverwriteLiveDrafts() = runTest {
         val store = ConversationStore(tmp.newFolder())
         val vm = vm(store)
@@ -891,6 +963,7 @@ class ChatViewModelTest {
         vm.openConversation(second)
         assertEquals("second share", vm.ui.value.input)
         vm.deleteConversation(first)
+        runCurrent()
         assertFalse(shared.attachmentFile("one.jpg")!!.exists())
         assertEquals("second share", vm.ui.value.input)
     }
@@ -3704,6 +3777,41 @@ class ChatViewModelTest {
         assertEquals(listOf(source to branch), workspace.calls)
     }
 
+    @Test fun retryWithAttachmentsKeepsGeneratedMediaFromEarlierTurnsReadable() = runTest {
+        val store = ConversationStore(tmp.newFolder())
+        val source = store.newConversation()
+        val dirs = SandboxDirs(tmp.newFolder(), tmp.newFolder(), tmp.newFolder(), JVM_GATE, SandboxTree())
+        val workspace = dirs.workspace(WorkspaceKey.Conversation(source))
+        val files = listOf("inbox/a.pdf", "out/audio/line.wav", "out/images/cat.png", "out/video/clip.mp4")
+        for (path in files) {
+            File(workspace, path).apply { parentFile!!.mkdirs(); writeText(path) }
+        }
+        store.append(source, Turn("生成媒体", "好", "succeeded",
+            audios = listOf(GeneratedAudio("/workspace/out/audio/line.wav")),
+            photos = listOf(GeneratedPhoto("/workspace/out/images/cat.png")),
+            videos = listOf(GeneratedVideo("/workspace/out/video/clip.mp4"))))
+        store.append(source, Turn("附件:/workspace/inbox/a.pdf(11 B)", "好", "succeeded"))
+        // JVM_GATE 的附件读写需要 Unix 文件属性。只替代这一步，生成媒体走真实的工作区复制。
+        val branch = object : BranchWorkspace by AndroidBranchWorkspace(dirs) {
+            override suspend fun copyInboxForRetry(sourceId: String, targetId: String, paths: List<String>, maxBytes: Long): List<RetryAttachmentResult> {
+                assertEquals(listOf("/workspace/inbox/a.pdf"), paths)
+                val target = dirs.workspace(WorkspaceKey.Conversation(targetId))
+                File(workspace, "inbox/a.pdf").copyTo(File(target, "inbox/a.pdf"))
+                return listOf(RetryAttachmentResult(paths.single(), RetryAttachmentStatus.COPIED, 11))
+            }
+        }
+        val vm = ChatViewModel(backgroundScope, state, stage, actions, store, branchWorkspace = branch).also { runCurrent() }
+        vm.openConversation(source)
+
+        val retry = vm.branchBefore(1)!!
+
+        assertTrue(retry.failures.isEmpty())
+        assertEquals("/workspace/inbox/a.pdf", vm.ui.value.attachments.single().workspacePath)
+        val target = dirs.workspace(WorkspaceKey.Conversation(retry.conversationId))
+        for (path in files) assertEquals(path, File(target, path).readText())
+        assertEquals(BranchCopyResult(3), vm.branchCopy.value)
+    }
+
     @Test fun retryRestoresAttachmentsInOrderAndSendsEditedTextWithoutImportingThem() = runTest {
         val store = ConversationStore(tmp.newFolder())
         val source = store.newConversation()
@@ -4050,6 +4158,91 @@ class ChatViewModelTest {
         assertEquals(p1.id, deletedProjectId)
         assertTrue(vm.ui.value.conversationId != draftId)
         assertNull(vm.ui.value.projectId)
+    }
+
+    @Test fun failedProjectDeletionKeepsTheOpenSharedDraftAndItsFile() = runTest {
+        val conversations = ConversationStore(tmp.newFolder("chats"))
+        val projects = com.wangzan101.mika.chat.ProjectStore(tmp.newFolder("projects"))
+        val resolver = com.wangzan101.mika.chat.WorkspaceResolver(conversations, projects)
+        val shared = SharedDraftStore(tmp.newFolder("drafts"))
+        val project = projects.create("project").getOrThrow()
+        conversations.append("removed", Turn("旧消息", "已完成", "succeeded"))
+        conversations.setProject("removed", project.id)
+        val vm = ChatViewModel(
+            backgroundScope, state, stage, actions, conversations, sharedDrafts = shared,
+            appLabel = { it }, activities = acts, steers = steerFlow,
+            projectStore = projects, removeProject = {
+                conversations.delete("removed")
+                throw java.io.IOException("disk full")
+            },
+            workspaceResolver = resolver, shownTask = shown, activeConversations = active,
+        ).also { runCurrent() }
+        vm.openConversation("removed")
+        assertTrue(vm.openSharedDraft(SharedDraft("", "old draft"), inCurrentConversation = true))
+        vm.newConversation(project.id)
+        val file = shared.attachmentFile("image.jpg")!!.apply { writeBytes(byteArrayOf(1)) }
+        val image = SharedDraftAttachment("image.jpg", "image.jpg", 1)
+        assertTrue(vm.openSharedDraft(SharedDraft("", "shared text", image), inCurrentConversation = true))
+        val id = vm.ui.value.conversationId!!
+        assertEquals(setOf("removed", id), shared.readAll().map { it.conversationId }.toSet())
+        assertEquals(project.id, vm.ui.value.projectId)
+        vm.deleteProject(project.id)
+        runCurrent()
+        assertTrue(projects.get(project.id) != null)
+        assertEquals(setOf("removed"), vm.deleted.value)
+        assertEquals(listOf(SharedDraft(id, "shared text", image)), shared.readAll())
+        assertTrue(file.isFile)
+        vm.openConversation(id)
+        assertEquals("shared text", vm.ui.value.input)
+        assertEquals(image.name, vm.ui.value.attachments.single().name)
+    }
+
+    @Test fun batchDeleteOnlyClearsDraftsOfDeletedConversations() = runTest {
+        val shared = SharedDraftStore(tmp.newFolder())
+        val vm = ChatViewModel(backgroundScope, state, stage, actions, ConversationStore(tmp.newFolder()),
+            sharedDrafts = shared, shownTask = shown, activeConversations = active,
+            removeConversation = { if (it == "kept") throw java.io.IOException("disk full") })
+        runCurrent()
+        for (id in listOf("removed", "kept")) {
+            vm.openConversation(id)
+            assertTrue(vm.openSharedDraft(SharedDraft("", id), inCurrentConversation = true))
+        }
+        vm.deleteConversations(listOf("removed", "kept"))
+        runCurrent()
+        assertEquals(listOf("kept"), shared.readAll().map { it.conversationId })
+        vm.openConversation("kept")
+        assertEquals("kept", vm.ui.value.input)
+    }
+
+    @Test fun failedProjectDeletionKeepsTheMembersDrafts() = runTest {
+        val conversations = ConversationStore(tmp.newFolder("chats"))
+        val projects = com.wangzan101.mika.chat.ProjectStore(tmp.newFolder("projects"))
+        val resolver = com.wangzan101.mika.chat.WorkspaceResolver(conversations, projects)
+        val p1 = projects.create("科研").getOrThrow()
+        val vm = ChatViewModel(
+            backgroundScope, state, stage, actions, conversations,
+            appLabel = { it }, activities = acts, steers = steerFlow,
+            projectStore = projects,
+            removeProject = { throw java.io.IOException("disk full") },
+            workspaceResolver = resolver, shownTask = shown, activeConversations = active,
+        ).also { runCurrent() }
+
+        vm.newConversation(p1.id)
+        vm.input("先建个草稿")
+        val draftId = vm.ui.value.conversationId!!
+        vm.newConversation(p1.id)
+        vm.input("正开着的一半")
+        val openId = vm.ui.value.conversationId!!
+
+        vm.deleteProject(p1.id)
+        runCurrent()
+
+        assertEquals(emptySet<String>(), vm.deleted.value)
+        assertTrue(projects.get(p1.id) != null)
+        assertEquals(mapOf(draftId to "先建个草稿", openId to "正开着的一半"), vm.draftConversations.value.associate { it.id to it.title })
+        vm.openConversation(openId)
+        assertEquals("正开着的一半", vm.ui.value.input)
+        assertEquals(p1.id, vm.ui.value.projectId)
     }
 
     @Test fun deletingProjectImmediatelyMarksItsHiddenConversationForDeletion() = runTest {

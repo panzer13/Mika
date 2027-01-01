@@ -50,6 +50,8 @@ dependencies {
     // 测试里的 TLS 1.3 与导出密钥:用和 Android 平台同源的 TLS 实现,只进测试类路径
     testImplementation(libs.conscrypt.openjdk.uber)
     testFixturesImplementation(libs.junit)
+    // 回环地址的假服务器(MockLoopback)微信的测试 core 和 app 都有;扩展的签名里有它的类型,用 api
+    testFixturesApi(libs.okhttp.mockwebserver)
     // 小应用的库在 JVM 上用 sqlite-jdbc 代替安卓的 SQLite;JdbcSqlDb 在 testFixtures 里,app 的测试也能用
     testImplementation(libs.sqlite.jdbc)
     testFixturesImplementation(libs.sqlite.jdbc)
@@ -146,7 +148,7 @@ val repoTest by tasks.registering(Test::class) {
 
 tasks.test {
     // 跨语言 CLI 契约由 cliTest 显式运行;纯 JVM 测试不要求电脑安装 Python。
-    exclude("**/RemoteCliContractTest*")
+    exclude("**/RemoteCliContractTest*", "**/DesktopAgentContractTest*")
     // 真网关跨语言测试显式运行,普通 JVM 测试不要求安装 Go。
     exclude("**/RelayGatewayIntegrationTest*")
     // 读仓库文件的测试归 repoTest(见上)
@@ -196,7 +198,8 @@ val cliContractTest by tasks.registering(Test::class) {
     description = "真实 Python CLI 对接 Kotlin 任务 API,核对只走 /api/v1"
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.main.get().output + sourceSets.test.get().runtimeClasspath
-    include("**/RemoteCliContractTest*")
+    include("**/RemoteCliContractTest*", "**/DesktopAgentContractTest*")
+    inputs.file(rootProject.file("tools/mcp/desktop_agent.py"))
     inputs.dir(rootProject.file("companions/mika/scripts"))
     inputs.dir(rootProject.file("companions/mika-feishu/src"))
     systemProperty("mika.python", providers.gradleProperty("mikaPython").getOrElse("python3"))

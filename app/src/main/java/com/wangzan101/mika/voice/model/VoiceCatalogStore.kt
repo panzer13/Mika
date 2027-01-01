@@ -45,7 +45,11 @@ class VoiceCatalogStore(
         encodeDefaults = true
     }
     private val mutable = MutableStateFlow(readSnapshot(migrated))
-    val state: StateFlow<VoiceCatalogSnapshot> = mutable.asStateFlow()
+    // 编辑和落盘只读基础目录。运行视图另含迁移失败时的临时条目，不能作为下次合并的底稿。
+    internal val editableState: StateFlow<VoiceCatalogSnapshot> = mutable.asStateFlow()
+    private val runtime = MutableStateFlow(mutable.value)
+    val state: StateFlow<VoiceCatalogSnapshot> = runtime.asStateFlow()
+    private var overlay: ((VoiceCatalogSnapshot) -> VoiceCatalogSnapshot)? = null
 
     @Synchronized
     fun upsertService(service: VoiceService) {
@@ -395,7 +399,8 @@ class VoiceCatalogStore(
      * [VoiceCatalogSnapshot.shutDownNotice] 提示一次。
      * 请求发往哪台主机:绑定里填的接口地址;没填时借用聊天账号的([providerBaseUrl] 按账号 id 查),
      * 实时模型退回协议默认地址。替代走另一个朗读接口的,朗读配置换成新接口(声音新接口没有的换默认)。
-     * 同一服务里已有替代 id 时并进那一条,各项能力取原有的、缺的补上。没有要换的不写。
+     * 同一服务里已有替代 id 时并进那一条,各项能力取原有的、缺的补上。
+     * 旧预设写死、已经失效的音色也在这里清掉([RetiredVoiceModels.withoutPresetVoices])。没有要换的不写。
      */
     @Synchronized
     fun retireModels(
@@ -409,13 +414,14 @@ class VoiceCatalogStore(
         commit { next }
     }
 
-    /** [retireModels] 要把 [current] 换成什么;没有要换的为 null。只算,不写。 */
+    /** [retireModels] 要把 [saved] 换成什么;没有要换的为 null。只算,不写。 */
     private fun retired(
-        current: VoiceCatalogSnapshot,
+        saved: VoiceCatalogSnapshot,
         providerBaseUrl: (String) -> String?,
         today: LocalDate,
         shutdowns: List<RetiredVoiceModels.Shutdown>,
     ): VoiceCatalogSnapshot? {
+        val current = saved.copy(models = saved.models.map(RetiredVoiceModels::withoutPresetVoices))
         val services = current.services.associateBy { it.id }
         val retirements = HashMap<Pair<String, String>, RetiredVoiceModels.Retirement>()
         val stops = HashMap<Pair<String, String>, Set<VoiceCapability>>()
@@ -429,7 +435,7 @@ class VoiceCatalogStore(
             listed.filter { RetiredVoiceModels.shutDown(hosts[it], it, model.id, today, shutdowns) }.toSet()
                 .takeIf { it.isNotEmpty() }?.let { stops[model.serviceId to model.id] = it }
         }
-        if (retirements.isEmpty() && stops.isEmpty()) return null
+        if (retirements.isEmpty() && stops.isEmpty()) return current.takeIf { it != saved }
         val renames = retirements.mapValues { it.value.to }
         fun VoiceModelRef.renamed() = renames[serviceId to modelId]?.let { copy(modelId = it) } ?: this
         fun VoiceModelRef.stopped() = stops[serviceId to modelId]?.contains(capability) == true
@@ -514,20 +520,21 @@ class VoiceCatalogStore(
      */
     @Synchronized
     fun overlayLegacy(projection: VoiceCatalogSnapshot, providerBaseUrl: (String) -> String? = { null }) {
-        val current = mutable.value
-        val next = when {
-            current.error == VoiceCatalogError.UnsupportedSchema -> return
-            current.error != null -> projection.copy(
+        val base = mutable.value
+        if (base.error == VoiceCatalogError.UnsupportedSchema || (base.error == null && base.legacyMigrationComplete)) return
+        fun project(current: VoiceCatalogSnapshot): VoiceCatalogSnapshot {
+            val next = if (current.error != null) projection.copy(
                 legacyMigrationComplete = current.legacyMigrationComplete,
                 error = current.error,
                 rawSnapshot = current.rawSnapshot,
                 projected = true,
-            )
-            current.legacyMigrationComplete -> return
-            else -> mergeLegacy(current, projection)
+            ) else mergeLegacy(current, projection)
+            // 迁移成功后目录会替换已下线的模型；投影也替换，但不写盘。
+            return retired(next, providerBaseUrl, LocalDate.now(), RetiredVoiceModels.shutdowns) ?: next
         }
-        // 迁移成功后目录会把服务商已下线的模型换成替代的([retireModels]);投影出来的照样换,只是不写盘
-        mutable.value = retired(next, providerBaseUrl, LocalDate.now(), RetiredVoiceModels.shutdowns) ?: next
+        val visible = project(base)
+        overlay = ::project
+        runtime.value = visible
     }
 
     private fun mergeLegacy(base: VoiceCatalogSnapshot, projection: VoiceCatalogSnapshot): VoiceCatalogSnapshot {
@@ -574,7 +581,9 @@ class VoiceCatalogStore(
         val current = mutable.value
         check(current.error != null) { "Voice catalog is readable; refusing to reset" }
         runCatching { backend.clear() }
+        overlay = null
         mutable.value = VoiceCatalogSnapshot(legacyMigrationComplete = false)
+        runtime.value = mutable.value
     }
 
     private fun commit(
@@ -587,10 +596,13 @@ class VoiceCatalogStore(
         }
         val next = transform(current).copy(error = null, rawSnapshot = null)
         validate(next)
+        val visible = if (allowPreMigrationReplacement) next else overlay?.invoke(next) ?: next
         val encoded = json.encodeToString(next)
         val written = runCatchingLogged("voice catalog write") { backend.write(encoded) }.getOrDefault(false)
         check(written) { "Voice catalog write failed" }
+        if (allowPreMigrationReplacement) overlay = null
         mutable.value = next
+        runtime.value = visible
     }
 
     private fun readSnapshot(migrated: Boolean): VoiceCatalogSnapshot {

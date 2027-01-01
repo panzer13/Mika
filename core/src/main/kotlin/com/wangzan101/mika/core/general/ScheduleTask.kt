@@ -192,8 +192,9 @@ internal object ScheduleTask : AgentTool {
         if (days.any { it == 0 } || (clocks == null && days.isNotEmpty())) return ToolExecution(okObj {
             put("scheduled", false); put("reason", "invalid_weekdays")
         })
+        val firstMs = runCatching { first?.let { Instant.parse(it).toEpochMilli() } }
+            .getOrElse { return ToolExecution(okObj { put("scheduled", false); put("reason", "invalid_time") }) }
         val at = runCatching {
-            val firstMs = first?.let { Instant.parse(it).toEpochMilli() }
             if (clocks == null) firstMs ?: error("missing time")
             else {
                 ZoneId.of(zone)
@@ -228,6 +229,7 @@ internal object ScheduleTask : AgentTool {
             calendarTime = clocks?.first(), calendarZone = if (clocks != null) zone else null, calendarDays = days,
             notifyWhen = notifyWhen, cooldownMs = cooldown, enabled = a.bool("enabled", true),
             calendarTimes = clocks?.takeIf { it.size > 1 }.orEmpty(),
+            calendarNotBeforeMs = firstMs?.takeIf { clocks != null && it > 0 },
             executionWindowZone = execution.zone, executionWindows = execution.windows)
             .let { it.withSpec(it.spec.withZoneFollowing(null)) }
         val create = ctx.config.scheduleTrigger ?: return ToolExecution(okObj {
@@ -340,7 +342,8 @@ internal object ScheduleTask : AgentTool {
         val cooldown = a.int("cooldownMinutes", 0, 525600)
         if (condition.isBlank() && (a.str("notifyWhen") != null || (cooldown ?: 0) > 0))
             throw ArgError("condition", "notifyWhen and cooldown require a condition")
-        val at = a.str("at") ?: Instant.ofEpochMilli(original.nextAtMs).toString()
+        val requestedAt = a.str("at")
+        val at = requestedAt ?: Instant.ofEpochMilli(original.nextAtMs).toString()
         val now = System.currentTimeMillis()
         val draft = original.toPlanDraft().copy(
             content = reminder ?: goal, reminder = reminder != null, condition = condition,
@@ -357,20 +360,21 @@ internal object ScheduleTask : AgentTool {
             executionWindow = execution.mode, windowStart = execution.start, windowEnd = execution.end,
             executionZone = execution.zone ?: original.toPlanDraft().executionZone,
         )
-        val floor = if (clocks.isNotEmpty() && a.str("at") != null) {
-            val first = runCatching { Instant.parse(at).toEpochMilli() }.getOrElse { throw ArgError("at", "must be ISO 8601 with timezone") }
-            maxOf(now, first - 1)
-        } else now
+        val first = when {
+            clocks.isEmpty() -> null
+            requestedAt == null -> original.calendarNotBeforeMs
+            else -> runCatching { Instant.parse(requestedAt).toEpochMilli() }
+                .getOrElse { throw ArgError("at", "must be ISO 8601 with timezone") }
+        }
+        val floor = maxOf(now, (first ?: 0L) - 1)
         // 预授权的号码是用户为这件事、这个时机同意的:模型改了目标或条件就作废,要用户回编辑界面重新开
         val keepsCallAuthorization = goal == original.goal && reminder == null && draft.condition.trim().ifEmpty { null } == original.conditionGoal
-        // 模型编辑根据是否提交了排期字段决定是否重算，显式的 at 可以把首次时段提前。
-        val edit = planEdit(draft, original, floor, preserveFutureCalendarStart = false)
+        // 只有明确给出 at 才替换起点。其余编辑由编辑器比较实际规则，重排也不能早于原定起点。
+        val edit = planEdit(draft, original, floor, preserveFutureCalendarStart = requestedAt == null)
         val spec = edit.spec.copy(
             goal = goal, reminderText = reminder,
             preauthorizedCallNumber = original.preauthorizedCallNumber.takeIf { keepsCallAuthorization },
         )
-        val timingChanged = listOf("at", "intervalMinutes", "repeatAt", "repeatTimes", "repeatZone", "weekdays")
-            .any { a.o[it] != null && a.o[it] !is JsonNull }
-        return edit.copy(spec = spec, startAtMs = edit.startAtMs.takeIf { timingChanged })
+        return edit.copy(spec = spec, calendarNotBeforeMs = first?.takeIf { it > 0 })
     }
 }

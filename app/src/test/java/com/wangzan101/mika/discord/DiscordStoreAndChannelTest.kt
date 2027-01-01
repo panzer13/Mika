@@ -15,6 +15,7 @@ import com.wangzan101.mika.core.run.SendOutcome
 import com.wangzan101.mika.channel.ChannelGroupPolicy
 import com.wangzan101.mika.channel.groupPeer
 import com.wangzan101.mika.settings.KeyCipher
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
@@ -106,6 +107,25 @@ class DiscordStoreAndChannelTest {
         attachments = if (image) listOf(DiscordAttachment("a$id", "photo.png", 10L, "https://cdn.example/photo.png", contentType = "image/png")) else emptyList(),
         referencedMessage = quote?.let { DiscordReferencedMessage("q$id", it) },
     )
+
+    @Test fun incompleteHistoryRetainsPrivateIdsBeyondTheRollingLedger() {
+        val dir = tmp.newFolder()
+        val account = sampleAccount()
+        val store = DiscordStore(dir, passthroughCipher).apply { saveAccount(account) }
+        store.acknowledge("1000", privateMessage = true)
+        val from = checkNotNull(store.beginCatchUp(account))
+        for (n in 1002..1514) {
+            assertTrue(store.journal(PendingChannelMessage(n.toString(), peer, "task")))
+            store.acknowledge(n.toString())
+        }
+
+        val retry = DiscordStore(dir, passthroughCipher)
+        assertTrue(retry.journal(PendingChannelMessage("1001", peer, "missed")))
+        for (n in 1002..1514) assertFalse(retry.journal(PendingChannelMessage(n.toString(), peer, "task")))
+        retry.completeCatchUp(account, from)
+        assertEquals("1514", DiscordStore(dir, passthroughCipher).catchUpCursor())
+        assertFalse(retry.hasMessage("1002"))
+    }
 
     @Test fun storePersistsAccountUnlockChecksAndDeduplicatesMessages() {
         val dir = tmp.newFolder()
@@ -249,6 +269,23 @@ class DiscordStoreAndChannelTest {
         assertEquals(1, h.notices.size)
     }
 
+    @Test fun quotedStickersAreRecognizedInBothDiscordFormats() = runTest {
+        val json = Json { ignoreUnknownKeys = true }
+        for (field in listOf("sticker_items", "stickers")) {
+            val h = harness(save = everyImageSaved())
+            val quoted = json.decodeFromString<DiscordReferencedMessage>(
+                """{"id":"q","$field":[{"id":"s1","name":"wave"}]}""")
+            h.channel.handleIncoming(dm("reply", "describe this").copy(referencedMessage = quoted))
+            assertTrue(h.received.isEmpty())
+            assertEquals("这类消息暂不支持，请发文字或图片。", h.notices.single().text)
+
+            val photo = DiscordAttachment("p", "a.png", 10L, "https://cdn.example/a.png", contentType = "image/png")
+            h.channel.handleIncoming(dm("image", "this picture").copy(attachments = listOf(photo), referencedMessage = quoted))
+            assertTrue((h.received.single() as ChannelInput.Text).text.contains("discord_image_0.png"))
+            assertEquals(1, h.notices.size)
+        }
+    }
+
     /** 那句提示跟着这条消息的记录一起落盘:任务中心确认之前重投,提示和任务一起再交一遍。 */
     @Test fun mixedMessageIsReplayedTogetherWithItsNotice() = runTest {
         val h = harness()
@@ -321,6 +358,65 @@ class DiscordStoreAndChannelTest {
             val delete = server.takeRequest()
             assertEquals("DELETE", delete.method)
             assertEquals("/api/v10/channels/dm1/messages/m1", delete.path)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test fun liveStopDuringHistoryFailureSuppressesOnlyEarlierTasksOnRetry() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val dir = tmp.newFolder()
+            val store = DiscordStore(dir, passthroughCipher).apply { saveAccount(sampleAccount()) }
+            val received = mutableListOf<ChannelInput>()
+            val api = DiscordApi(OkHttpClient(), baseUrl = server.url("/api/v10").toString().trimEnd('/'))
+            fun connect(box: DiscordStore) = DiscordChannel(api, box, images(false), { 1024L }, { "images failed" })
+                .also { it.start(ChannelInputSink { input -> received += input }) }
+            val channel = connect(store)
+            channel.handleIncoming(dm("1000", "first"))
+            channel.acknowledge("1000")
+            received.clear()
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertTrue(runCatching { channel.catchUp() }.isFailure)
+            channel.handleIncoming(dm("1002", "/stop"))
+            channel.acknowledge("1002")
+
+            server.enqueue(MockResponse().setBody(historyPage(listOf(1003, 1002, 1001))))
+            connect(DiscordStore(dir, passthroughCipher)).catchUp()
+            assertEquals(listOf("/stop", "task 1003"), received.map { (it as ChannelInput.Text).text })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test fun historyFailureAndNewLiveMessageDoNotSkipOfflineMessagesAfterRestart() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val dir = tmp.newFolder()
+            val store = DiscordStore(dir, passthroughCipher).apply { saveAccount(sampleAccount()) }
+            val received = mutableListOf<ChannelInput>()
+            val api = DiscordApi(OkHttpClient(), baseUrl = server.url("/api/v10").toString().trimEnd('/'))
+            fun connect(box: DiscordStore) = DiscordChannel(api, box, images(false), { 1024L }, { "images failed" })
+                .also { it.start(ChannelInputSink { input -> received += input }) }
+            val channel = connect(store)
+            channel.handleIncoming(dm("1000", "seen live"))
+            channel.acknowledge("1000")
+            received.clear()
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertTrue(runCatching { channel.catchUp() }.isFailure)
+            server.takeRequest()
+            channel.handleIncoming(dm("1002", "new live"))
+            channel.acknowledge("1002")
+
+            val reopened = DiscordStore(dir, passthroughCipher)
+            assertEquals("1000", reopened.catchUpCursor())
+            server.enqueue(MockResponse().setBody(historyPage(listOf(1002, 1001))))
+            connect(reopened).catchUp()
+            assertEquals("1000", server.takeRequest().requestUrl!!.queryParameter("after"))
+            assertEquals(listOf("1002", "1001"), received.map { (it as ChannelInput.Text).messageId })
+            assertEquals("1002", DiscordStore(dir, passthroughCipher).catchUpCursor())
         } finally {
             server.shutdown()
         }
@@ -464,6 +560,23 @@ class DiscordStoreAndChannelTest {
         assertEquals("这类消息暂不支持，请发文字或图片。", h.notices.single().text)
         h.channel.handleIncoming(guild("g2", owner, "<@bot1>"))
         assertEquals(1, h.notices.size)
+    }
+
+    @Test fun guildStickerItemsInGatewayPayloadAreNotBareMentions() = runTest {
+        val h = harness()
+        h.store.groups.set(ChannelGroupPolicy(allowGroupMentions = true))
+        val payload = """
+            {
+                "id":"g1", "channel_id":"chan1", "guild_id":"guild1",
+                "author":{"id":"owner1","username":"alice"}, "content":"<@bot1>",
+                "sticker_items":[{"id":"s1","name":"wave","format_type":1}]
+            }
+        """.trimIndent()
+        val json = Json { ignoreUnknownKeys = true }
+        val message = json.decodeFromString(DiscordMessage.serializer(), payload)
+        h.channel.handleIncoming(message)
+        assertTrue(h.received.isEmpty())
+        assertEquals("这类消息暂不支持，请发文字或图片。", h.notices.single().text)
     }
 
     @Test fun groupRepliesGoToTheGuildChannel() = runTest {

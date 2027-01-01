@@ -14,6 +14,10 @@ import kotlin.math.abs
 /** 一次进程运行的原始结果;[timedOut] 只表示 Kotlin 侧的兜底时限到了。 */
 internal class ProcOutcome(val exitCode: Int, val output: ByteArray, val droppedBytes: Long, val timedOut: Boolean, val durationMs: Long)
 
+/** 启动器报错也可能回显整条命令,只有成功退出并单独打印了标记才说明探测成功。 */
+internal fun ProcOutcome.printedMarker(marker: String): Boolean =
+    !timedOut && exitCode == 0 && output.toString(Charsets.UTF_8).lineSequence().any { it.trim() == marker }
+
 /** 拼启动器 + PRoot 的命令行与环境变量。 */
 object ProcRunner {
     const val OUTPUT_LIMIT = 1 shl 20
@@ -24,7 +28,7 @@ object ProcRunner {
     private val ENV_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*")
     /** 基础 allowlist 里由 Mika 自己填的键,解析出的环境不得覆盖。 */
     private val RESERVED_ENV = setOf(
-        "PROOT_LOADER", "PROOT_TMP_DIR", "HOME", "PATH", "LANG", "TMPDIR", "TZ",
+        "PROOT_LOADER", "PROOT_TMP_DIR", "PROOT_NO_SECCOMP", "HOME", "PATH", "LANG", "TMPDIR", "TZ",
         "MIKA_BRIDGE", "MIKA_TOKEN", "MIKA_CONVERSATION", "TERM", "HISTFILE",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -79,9 +83,11 @@ object ProcRunner {
         pty: Boolean = false,
         /** 解析出的显式环境(stdio 秘密经这里进进程);只追加、不覆盖基础项,键/值经校验。 */
         extra: Map<String, String> = emptyMap(),
+        plain: Boolean = ProotAcceleration.isOff(dirs),
     ): Map<String, String> = buildMap {
         put("PROOT_LOADER", dirs.lib("libproot_loader.so").path)
         put("PROOT_TMP_DIR", dirs.tmp.path)
+        if (plain) put("PROOT_NO_SECCOMP", "1")
         put("HOME", SandboxPaths.HOME)
         put("PATH", PATH)
         put("LANG", "C.UTF-8")
